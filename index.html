@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#222222">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Web App Previewer</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; height: 100%; font-family: sans-serif; }
+    body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
+    #bar {
+      display: flex; align-items: center; gap: 10px;
+      height: 36px; padding: 0 10px;
+      background: #222; color: #eee; font-size: 13px; flex-shrink: 0;
+    }
+    #load-btn {
+      padding: 3px 10px; font-size: 12px; cursor: pointer;
+      background: #444; color: #fff; border: 1px solid #666; border-radius: 3px;
+    }
+    #load-btn:hover { background: #555; }
+    #status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #ccc; }
+    #main { flex: 1; position: relative; background: #fff; }
+    #preview { width: 100%; height: 100%; border: none; display: block; }
+    #empty {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      color: #666; font-size: 14px; background: #fafafa;
+    }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <header id="bar">
+    <button id="load-btn" type="button">読込 (.zip / .html)</button>
+    <input id="file-input" type="file" accept=".zip,.html,.htm" hidden>
+    <span id="status">0 files</span>
+  </header>
+  <main id="main">
+    <div id="empty">.zip または .html ファイルを読み込んでください</div>
+    <iframe id="preview" hidden></iframe>
+  </main>
+
+  <script>
+    const DB_NAME = '__web_previewer_storage_v1__';
+    const DB_VERSION = 1;
+    const STORE_FILES = 'files';
+    const STORE_META = 'meta';
+
+    const MIME_TYPES = {
+      html: 'text/html; charset=utf-8',
+      htm: 'text/html; charset=utf-8',
+      js: 'application/javascript; charset=utf-8',
+      mjs: 'application/javascript; charset=utf-8',
+      cjs: 'application/javascript; charset=utf-8',
+      css: 'text/css; charset=utf-8',
+      json: 'application/json; charset=utf-8',
+      webmanifest: 'application/manifest+json; charset=utf-8',
+      map: 'application/json; charset=utf-8',
+      svg: 'image/svg+xml',
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      gif: 'image/gif',
+      webp: 'image/webp',
+      avif: 'image/avif',
+      ico: 'image/x-icon',
+      wasm: 'application/wasm',
+      woff: 'font/woff',
+      woff2: 'font/woff2',
+      ttf: 'font/ttf',
+      otf: 'font/otf',
+      mp3: 'audio/mpeg',
+      wav: 'audio/wav',
+      ogg: 'audio/ogg',
+      m4a: 'audio/mp4',
+      mp4: 'video/mp4',
+      webm: 'video/webm',
+      txt: 'text/plain; charset=utf-8',
+      md: 'text/plain; charset=utf-8',
+      csv: 'text/csv; charset=utf-8',
+      xml: 'application/xml; charset=utf-8',
+      pdf: 'application/pdf'
+    };
+
+    const loadBtn = document.getElementById('load-btn');
+    const fileInput = document.getElementById('file-input');
+    const statusEl = document.getElementById('status');
+    const previewEl = document.getElementById('preview');
+    const emptyEl = document.getElementById('empty');
+
+    function getMimeType(path) {
+      const ext = path.split('.').pop().toLowerCase();
+      return MIME_TYPES[ext] || 'application/octet-stream';
+    }
+
+    function normalizePath(raw) {
+      const parts = raw.replace(/\\/g, '/').split('/');
+      const stack = [];
+      for (const part of parts) {
+        if (!part || part === '.') continue;
+        if (part === '..') stack.pop();
+        else stack.push(part);
+      }
+      return stack.join('/');
+    }
+
+    function openDB() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open(DB_NAME, DB_VERSION);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(STORE_FILES)) {
+            db.createObjectStore(STORE_FILES, { keyPath: 'path' });
+          }
+          if (!db.objectStoreNames.contains(STORE_META)) {
+            db.createObjectStore(STORE_META, { keyPath: 'key' });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function saveAppToDB(entries, meta) {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction([STORE_FILES, STORE_META], 'readwrite');
+        const fileStore = tx.objectStore(STORE_FILES);
+        const metaStore = tx.objectStore(STORE_META);
+        fileStore.clear();
+        metaStore.clear();
+        for (const entry of entries) {
+          fileStore.put(entry);
+        }
+        metaStore.put({ key: 'app', ...meta });
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onerror = () => { db.close(); reject(tx.error); };
+      });
+    }
+
+    async function loadMetaFromDB() {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_META, 'readonly');
+        const req = tx.objectStore(STORE_META).get('app');
+        req.onsuccess = () => { db.close(); resolve(req.result || null); };
+        req.onerror = () => { db.close(); reject(req.error); };
+      });
+    }
+
+    async function parseZip(arrayBuffer) {
+      const bytes = new Uint8Array(arrayBuffer);
+      const view = new DataView(arrayBuffer);
+
+      const minOffset = Math.max(0, bytes.length - 65557);
+      let eocdOffset = -1;
+      for (let i = bytes.length - 22; i >= minOffset; i--) {
+        if (view.getUint32(i, true) === 0x06054b50) {
+          const commentLen = view.getUint16(i + 20, true);
+          if (i + 22 + commentLen === bytes.length) {
+            eocdOffset = i;
+            break;
+          }
+        }
+      }
+      if (eocdOffset === -1) {
+        throw new Error('有効なZIPファイルではありません');
+      }
+
+      const totalEntries = view.getUint16(eocdOffset + 10, true);
+      const cdOffset = view.getUint32(eocdOffset + 16, true);
+      if (totalEntries === 0xffff || cdOffset === 0xffffffff) {
+        throw new Error('ZIP64形式には対応していません');
+      }
+
+      const utf8Fatal = new TextDecoder('utf-8', { fatal: true });
+      const utf8Loose = new TextDecoder('utf-8');
+      const sjisDecoder = new TextDecoder('shift-jis');
+      const decodeName = (nameBytes, isUtf8) => {
+        if (isUtf8) return utf8Loose.decode(nameBytes);
+        try { return utf8Fatal.decode(nameBytes); }
+        catch { return sjisDecoder.decode(nameBytes); }
+      };
+
+      const entries = [];
+      let ptr = cdOffset;
+
+      for (let i = 0; i < totalEntries; i++) {
+        if (view.getUint32(ptr, true) !== 0x02014b50) {
+          throw new Error('ZIPヘッダが破損しています');
+        }
+        const flags = view.getUint16(ptr + 8, true);
+        const method = view.getUint16(ptr + 10, true);
+        const compressedSize = view.getUint32(ptr + 20, true);
+        const uncompressedSize = view.getUint32(ptr + 24, true);
+        const nameLen = view.getUint16(ptr + 28, true);
+        const extraLen = view.getUint16(ptr + 30, true);
+        const commentLen = view.getUint16(ptr + 32, true);
+        const localHeaderOffset = view.getUint32(ptr + 42, true);
+
+        const nameBytes = bytes.subarray(ptr + 46, ptr + 46 + nameLen);
+        const rawName = decodeName(nameBytes, (flags & 0x0800) !== 0);
+        ptr += 46 + nameLen + extraLen + commentLen;
+
+        const cleanPath = normalizePath(rawName);
+        if (!cleanPath || rawName.endsWith('/') || rawName.endsWith('\\')) continue;
+        if (cleanPath.startsWith('__MACOSX/')) continue;
+
+        if (flags & 0x0001) {
+          throw new Error('暗号化ZIPには対応していません: ' + cleanPath);
+        }
+        if (view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
+          throw new Error('ローカルヘッダが破損しています: ' + cleanPath);
+        }
+
+        const lfhNameLen = view.getUint16(localHeaderOffset + 26, true);
+        const lfhExtraLen = view.getUint16(localHeaderOffset + 28, true);
+        const dataStart = localHeaderOffset + 30 + lfhNameLen + lfhExtraLen;
+
+        let dataBuffer;
+        if (compressedSize === 0 && uncompressedSize === 0) {
+          dataBuffer = new ArrayBuffer(0);
+        } else if (method === 0) {
+          dataBuffer = arrayBuffer.slice(dataStart, dataStart + compressedSize);
+        } else if (method === 8) {
+          const slice = bytes.subarray(dataStart, dataStart + compressedSize);
+          const stream = new Blob([slice]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+          dataBuffer = await new Response(stream).arrayBuffer();
+        } else {
+          throw new Error(`未対応の圧縮方式 (${method}): ${cleanPath}`);
+        }
+
+        entries.push({
+          path: cleanPath,
+          data: dataBuffer,
+          type: getMimeType(cleanPath),
+          size: dataBuffer.byteLength
+        });
+      }
+      return entries;
+    }
+
+    function findEntryHtml(entries) {
+      const htmls = entries
+        .map(e => e.path)
+        .filter(p => /\.html?$/i.test(p))
+        .sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+
+      if (htmls.length === 0) return null;
+
+      const exactIndex = htmls.find(p => /(^|\/)index\.html?$/i.test(p));
+      return exactIndex || htmls[0];
+    }
+
+    async function ensureServiceWorker() {
+      if (!('serviceWorker' in navigator)) {
+        throw new Error('Service Worker非対応のブラウザです');
+      }
+      await navigator.serviceWorker.register('./sw.js', { scope: './' });
+      await navigator.serviceWorker.ready;
+      if (!navigator.serviceWorker.controller) {
+        await new Promise((resolve) => {
+          navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true });
+        });
+      }
+    }
+
+    function showPreview(meta) {
+      if (!meta) {
+        previewEl.hidden = true;
+        previewEl.src = 'about:blank';
+        emptyEl.hidden = false;
+        statusEl.textContent = '0 files';
+        return;
+      }
+      emptyEl.hidden = true;
+      previewEl.hidden = false;
+      previewEl.src = 'about:blank';
+      requestAnimationFrame(() => {
+        previewEl.src = './__preview__/' + meta.entryPath.split('/').map(encodeURIComponent).join('/');
+      });
+      statusEl.textContent = `${meta.fileCount} files (${meta.sourceName})`;
+    }
+
+    async function handleFile(file) {
+      if (!file) return;
+      const lowerName = file.name.toLowerCase();
+      const isZip = lowerName.endsWith('.zip');
+      const isHtml = lowerName.endsWith('.html') || lowerName.endsWith('.htm');
+
+      if (!isZip && !isHtml) {
+        alert('読み込めるのは .zip または .html (.htm) ファイルのみです。');
+        return;
+      }
+
+      const prevStatus = statusEl.textContent;
+      statusEl.textContent = '展開中...';
+
+      try {
+        await ensureServiceWorker();
+        const buffer = await file.arrayBuffer();
+        let entries;
+        let entryPath;
+
+        if (isHtml) {
+          entries = [{
+            path: 'index.html',
+            data: buffer,
+            type: 'text/html; charset=utf-8',
+            size: buffer.byteLength
+          }];
+          entryPath = 'index.html';
+        } else {
+          const head = new Uint8Array(buffer, 0, Math.min(2, buffer.byteLength));
+          if (head[0] !== 0x50 || head[1] !== 0x4b) {
+            throw new Error('有効なZIPファイルではありません');
+          }
+          entries = await parseZip(buffer);
+          entryPath = findEntryHtml(entries);
+          if (!entryPath) {
+            throw new Error('ZIP内にHTMLファイルが見つかりません');
+          }
+        }
+
+        const meta = {
+          entryPath,
+          fileCount: entries.length,
+          sourceName: file.name,
+          updatedAt: Date.now()
+        };
+        await saveAppToDB(entries, meta);
+        showPreview(meta);
+      } catch (err) {
+        statusEl.textContent = prevStatus;
+        alert('読み込みエラー: ' + err.message);
+      }
+    }
+
+    loadBtn.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      fileInput.value = '';
+      handleFile(file);
+    });
+
+    window.addEventListener('dragover', (e) => e.preventDefault());
+    window.addEventListener('drop', (e) => {
+      e.preventDefault();
+      if (e.dataTransfer.files.length > 0) {
+        handleFile(e.dataTransfer.files[0]);
+      }
+    });
+
+    (async function init() {
+      try {
+        await ensureServiceWorker();
+        const meta = await loadMetaFromDB();
+        showPreview(meta);
+      } catch (err) {
+        statusEl.textContent = '初期化エラー (HTTPS環境で実行してください)';
+        console.error(err);
+      }
+    })();
+  </script>
+</body>
+</html>
