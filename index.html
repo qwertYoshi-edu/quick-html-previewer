@@ -17,12 +17,13 @@
       height: 36px; padding: 0 10px;
       background: #222; color: #eee; font-size: 13px; flex-shrink: 0;
     }
-    #load-btn {
-      padding: 3px 10px; font-size: 12px; cursor: pointer;
+    #load-btn, #reload-btn {
+      padding: 3px 10px; font-size: 12px; cursor: pointer; flex-shrink: 0;
       background: #444; color: #fff; border: 1px solid #666; border-radius: 3px;
     }
-    #load-btn:hover { background: #555; }
-    #status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #ccc; }
+    #load-btn:hover, #reload-btn:hover:not(:disabled) { background: #555; }
+    #reload-btn:disabled { opacity: 0.4; cursor: default; }
+    #status { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #ccc; }
     #main { flex: 1; position: relative; background: #fff; }
     #preview { width: 100%; height: 100%; border: none; display: block; }
     #empty {
@@ -37,6 +38,7 @@
     <button id="load-btn" type="button">読込 (.zip / .html)</button>
     <input id="file-input" type="file" accept=".zip,.html,.htm" hidden>
     <span id="status">0 files</span>
+    <button id="reload-btn" type="button" disabled>↻ 再読込</button>
   </header>
   <main id="main">
     <div id="empty">.zip または .html ファイルを読み込んでください</div>
@@ -86,10 +88,13 @@
     };
 
     const loadBtn = document.getElementById('load-btn');
+    const reloadBtn = document.getElementById('reload-btn');
     const fileInput = document.getElementById('file-input');
     const statusEl = document.getElementById('status');
     const previewEl = document.getElementById('preview');
     const emptyEl = document.getElementById('empty');
+
+    let currentMeta = null;
 
     function getMimeType(path) {
       const ext = path.split('.').pop().toLowerCase();
@@ -269,7 +274,10 @@
     }
 
     function showPreview(meta) {
-      if (!meta) {
+      currentMeta = meta || null;
+      reloadBtn.disabled = !currentMeta;
+
+      if (!currentMeta) {
         previewEl.hidden = true;
         previewEl.src = 'about:blank';
         emptyEl.hidden = false;
@@ -280,9 +288,9 @@
       previewEl.hidden = false;
       previewEl.src = 'about:blank';
       requestAnimationFrame(() => {
-        previewEl.src = './__preview__/' + meta.entryPath.split('/').map(encodeURIComponent).join('/');
+        previewEl.src = './__preview__/' + currentMeta.entryPath.split('/').map(encodeURIComponent).join('/');
       });
-      statusEl.textContent = `${meta.fileCount} files (${meta.sourceName})`;
+      statusEl.textContent = `${currentMeta.fileCount} files (${currentMeta.sourceName})`;
     }
 
     async function handleFile(file) {
@@ -340,6 +348,9 @@
     }
 
     loadBtn.addEventListener('click', () => fileInput.click());
+    reloadBtn.addEventListener('click', () => {
+      if (currentMeta) showPreview(currentMeta);
+    });
     fileInput.addEventListener('change', (e) => {
       const file = e.target.files[0];
       fileInput.value = '';
